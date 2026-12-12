@@ -1,0 +1,5 @@
+lm_eval[ifeval]==0.4.8
+transformers==4.57.1
+langdetect
+immutabledict
+nltk

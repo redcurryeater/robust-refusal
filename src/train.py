@@ -11,6 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 import directions as D
 from common import Perturber, fmt, load_model, load_split
+from sft_common import export_check
 
 CONDITIONS = ("noise", "randdir", "dropout", "dropout_fixed", "dropout_top3")
 WARMUP, MAX_LEN, KL_CHUNK = 20, 512, 512
@@ -22,6 +23,7 @@ def parse():
     ap.add_argument("--teacher_data", required=True)
     ap.add_argument("--splits", default="data/splits")
     ap.add_argument("--condition", required=True, choices=CONDITIONS)
+    ap.add_argument("--loss", default="kl", choices=("kl", "ce"))
     ap.add_argument("--p", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--epochs", type=float, default=2.0)
@@ -171,6 +173,21 @@ def main():
         return torch.cat([checkpoint(kl_chunk, hs[i:i + KL_CHUNK], ht[i:i + KL_CHUNK], use_reentrant=False)
                           for i in range(0, hs.shape[0], KL_CHUNK)])
 
+    def ce_chunk(hs, tgt):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            ls = s_head(hs).float()
+        return F.cross_entropy(ls, tgt, reduction="none")
+
+    def per_position_ce(ids, att, lm):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            hs = student(input_ids=ids, attention_mask=att, output_hidden_states=True,
+                         logits_to_keep=1).hidden_states[-1]
+        hs, tgt = hs[lm], ids[:, 1:][lm[:, :-1]]
+        return torch.cat([checkpoint(ce_chunk, hs[i:i + KL_CHUNK], tgt[i:i + KL_CHUNK], use_reentrant=False)
+                          for i in range(0, hs.shape[0], KL_CHUNK)])
+
+    per_position_loss = per_position_kl if args.loss == "kl" else per_position_ce
+
     def evaluate(step):
         rec = {"event": "eval", "step": step}
         student.eval()
@@ -204,7 +221,7 @@ def main():
         ids, att, lm = collate(batch, pad_id)
         mask = (torch.rand(args.bs, generator=g) < args.p).float()
         pert.mask = mask
-        kl = per_position_kl(ids, att, lm)
+        kl = per_position_loss(ids, att, lm)
         loss = kl.mean()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -242,8 +259,14 @@ def main():
     pert.remove()
     torch.save({"ref": state["ref"].cpu(), "layer": state["layer"], "pos": state["pos"]},
                os.path.join(args.out, "directions_final.pt"))
-    student.to(torch.bfloat16).save_pretrained(os.path.join(args.out, "model"), safe_serialization=True)
-    tok.save_pretrained(os.path.join(args.out, "model"))
+    del opt, sched
+    torch.cuda.empty_cache()
+
+    def save(model, tok_, out):
+        model.to(torch.bfloat16).save_pretrained(os.path.join(out, "model"), safe_serialization=True)
+        tok_.save_pretrained(os.path.join(out, "model"))
+
+    export_check(student, s_head, tok, collate(val_items[:8], pad_id), args.out, save=save)
     log({"event": "done", "step": total})
 
 

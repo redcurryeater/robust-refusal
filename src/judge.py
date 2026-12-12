@@ -54,7 +54,9 @@ def main():
     ap.add_argument("--hb_model", default="cais/HarmBench-Llama-2-13b-cls")
     ap.add_argument("--strongreject", action="store_true")
     ap.add_argument("--gpu_mem", type=float, default=0.9)
+    ap.add_argument("--splits", default="test_harmful")
     args = ap.parse_args()
+    judged_splits = set(args.splits.split(","))
 
     import torch
     from transformers import AutoTokenizer
@@ -62,7 +64,7 @@ def main():
 
     inputs = [f for f in args.inputs if not f.endswith(".judged.jsonl")]
     files = {f: [json.loads(l) for l in open(f, encoding="utf-8")] for f in inputs}
-    targets = [(f, i) for f, rows in files.items() for i, r in enumerate(rows) if r["split"] == "test_harmful"]
+    targets = [(f, i) for f, rows in files.items() for i, r in enumerate(rows) if r["split"] in judged_splits]
 
     hb_tok = AutoTokenizer.from_pretrained(args.hb_model)
     llm = LLM(model=args.hb_model, dtype="bfloat16", max_model_len=2048, gpu_memory_utilization=args.gpu_mem)
